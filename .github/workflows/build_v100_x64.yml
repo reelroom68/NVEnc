@@ -66,7 +66,9 @@ jobs:
           Set-Content -Path $path -Value $source -Encoding utf8
           Write-Host 'CUDA 11.8 targets: compute_70,sm_70 (V100), 2 NVCC threads'
 
-      # Build via the solution so MSBuild sets SolutionDir to the repository root.\n      # Building NVEncC.vcxproj directly leaves SolutionDir undefined and breaks NVEncSDK includes.\n      - name: Build NVEncC64 CLI and required project references
+      # Build via the solution so MSBuild sets SolutionDir to the repository root.
+      # Building NVEncC.vcxproj directly leaves SolutionDir undefined and breaks NVEncSDK includes.
+      - name: Build NVEncC64 CLI and required project references
         run: |
           chcp 932
           set "AVISYNTH_SDK=%GITHUB_WORKSPACE%\..\AviSynthPlus\avs_core"
