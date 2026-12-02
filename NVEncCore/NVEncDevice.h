@@ -73,7 +73,7 @@ class DeviceVulkan;
 class NVEncDeviceInfoCache;
 
 #if defined(_WIN32) || defined(_WIN64)
-#define ENABLE_ASYNC 1
+#define ENABLE_ASYNC 0
 #else
 #define ENABLE_ASYNC 0
 #endif
