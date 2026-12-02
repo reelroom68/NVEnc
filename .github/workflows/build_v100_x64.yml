@@ -1,0 +1,110 @@
+name: Build NVEncC64 for Tesla V100
+
+on:
+  push:
+    branches:
+      - fix/v100-x64-cli-build
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nvencc-v100:
+    name: NVEncC64 CLI (Windows x64 / CUDA 11.8 / sm_70)
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Checkout source and submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: true
+
+      - name: Download Windows build dependencies
+        run: |
+          curl -fSL --retry 3 -o ffmpeg_lgpl.7z https://github.com/rigaya/ffmpeg_dlls_for_hwenc/releases/download/20261124/ffmpeg_dlls_for_hwenc_20261124.7z || exit /b 1
+          7z x -offmpeg_lgpl -y ffmpeg_lgpl.7z || exit /b 1
+          curl -fSL --retry 3 -o hwenc_headers.7z https://github.com/rigaya/ffmpeg_dlls_for_hwenc/releases/download/20250830/hwenc_headers_20260411.7z || exit /b 1
+          7z x -o.. -y hwenc_headers.7z || exit /b 1
+          curl -fSL --retry 3 -o onnxruntime.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg || exit /b 1
+          7z x -tzip -oonnxruntime -y onnxruntime.nupkg build/native/include/* || exit /b 1
+          curl -fSL --retry 3 -o libvship.7z https://github.com/rigaya/ffmpeg_dlls_for_hwenc/releases/download/20250830/libvship_nvidia_5_0.7z || exit /b 1
+          7z x -olibvship_nvidia_5_0 -y libvship.7z || exit /b 1
+
+      - name: Set up MSBuild x64
+        uses: microsoft/setup-msbuild@v3
+        with:
+          msbuild-architecture: x64
+
+      - name: Install CUDA 11.8
+        run: |
+          curl -fSL --retry 3 -o cuda_installer.exe https://developer.download.nvidia.com/compute/cuda/11.8.0/network_installers/cuda_11.8.0_windows_network.exe || exit /b 1
+          cuda_installer.exe -s nvcc_11.8 cudart_11.8 curand_11.8 curand_dev_11.8 npp_11.8 npp_dev_11.8 nvml_dev_11.8 nvrtc_11.8 nvrtc_dev_11.8 visual_studio_integration_11.8 || exit /b 1
+          if not exist "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin\nvcc.exe" exit /b 1
+
+      - name: Target CUDA only at V100 (sm_70) on this runner
+        shell: pwsh
+        run: |
+          $path = 'cudaver.props'
+          $source = Get-Content $path -Raw
+          $marker = '<PropertyGroup Label="UserMacros" Condition="\'$(CUDA_PATH)\' == \'$(CUDA_PATH_V11_8)\'"'
+          $start = $source.IndexOf($marker)
+          if ($start -lt 0) { throw 'CUDA 11.8 property group not found' }
+          $end = $source.IndexOf('</PropertyGroup>', $start)
+          if ($end -lt 0) { throw 'CUDA 11.8 property group is incomplete' }
+          $end += '</PropertyGroup>'.Length
+          $section = $source.Substring($start, $end - $start)
+          if ($section -notmatch '<CUDA_CODE_GEN>[^<]+</CUDA_CODE_GEN>') { throw 'CUDA codegen not found' }
+          $updated = $section -replace '<CUDA_CODE_GEN>[^<]+</CUDA_CODE_GEN>', '<CUDA_CODE_GEN>compute_70,sm_70</CUDA_CODE_GEN>'
+          $updated = $updated -replace '<CUDA_THREADS>[^<]*</CUDA_THREADS>', '<CUDA_THREADS>-t 2</CUDA_THREADS>'
+          $source = $source.Substring(0, $start) + $updated + $source.Substring($end)
+          Set-Content -Path $path -Value $source -Encoding utf8
+          Write-Host 'CUDA 11.8 targets: compute_70,sm_70 (V100), 2 NVCC threads'
+
+      - name: Build NVEncC64 CLI and required project references
+        run: |
+          chcp 932
+          set "AVISYNTH_SDK=%GITHUB_WORKSPACE%\..\AviSynthPlus\avs_core"
+          set "VAPOURSYNTH_SDK=%GITHUB_WORKSPACE%\..\vapoursynth"
+          set "OPENCL_HEADERS=%GITHUB_WORKSPACE%\..\openclheaders"
+          set "VSHIP_DIR=%GITHUB_WORKSPACE%\..\vship"
+          set "ONNXRUNTIME_DIR=%GITHUB_WORKSPACE%\onnxruntime\build\native"
+          set "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8"
+          set "CUDA_PATH_V11_8=%CUDA_PATH%"
+          msbuild NVEncC\NVEncC.vcxproj /t:Build /p:Configuration=RelStatic /p:Platform=x64 /m:2 /v:minimal /fl /flp:logfile=nvencc-v100-build.log;verbosity=diagnostic
+          if errorlevel 1 exit /b 1
+
+      - name: Package CLI executable and runtime libraries
+        run: |
+          if not exist "_build\x64\RelStatic\NVEncC64.exe" exit /b 1
+          mkdir NVEncC_V100
+          copy "_build\x64\RelStatic\NVEncC64.exe" NVEncC_V100\ || exit /b 1
+          if exist "_build\x64\RelStatic\*.dll" copy "_build\x64\RelStatic\*.dll" NVEncC_V100\
+          copy "resource\nnedi3_weight\nnedi3_weights.bin" NVEncC_V100\ || exit /b 1
+          copy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin\nvrtc64_*_0.dll" NVEncC_V100\ || exit /b 1
+          copy "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin\nvrtc-builtins64_*.dll" NVEncC_V100\ || exit /b 1
+          if exist "libvship_nvidia_5_0\*.dll" copy "libvship_nvidia_5_0\*.dll" NVEncC_V100\
+          NVEncC_V100\NVEncC64.exe --check-avcodec-dll || exit /b 1
+          NVEncC_V100\NVEncC64.exe --check-cmd-parse || exit /b 1
+          7z a -mx7 NVEncC64_V100_sm70.7z .\NVEncC_V100\* || exit /b 1
+
+      - name: Upload NVEncC64 V100 package
+        uses: actions/upload-artifact@v7
+        with:
+          name: NVEncC64_V100_sm70
+          path: NVEncC64_V100_sm70.7z
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload diagnostic MSBuild log if build fails
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: NVEncC64_V100_build_log
+          path: nvencc-v100-build.log
+          if-no-files-found: ignore
+          retention-days: 7
